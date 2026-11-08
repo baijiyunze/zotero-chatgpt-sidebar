@@ -728,6 +728,114 @@ function uninstall(data, reason) {
 	zscLog("uninstall");
 }
 
+/* ------------------------------------------------------------------ */
+/* 干掉「显示/隐藏侧边栏 (Ctrl+Shift+S)」这类多余的悬浮提示             */
+/* ------------------------------------------------------------------ */
+
+const ZSC_TIP_ATTRS = ["tooltiptext", "dynamic-tooltiptext", "title"];
+
+/**
+ * 判断一条提示文案是不是"切换侧边栏"那种。
+ * 只认「显示/隐藏…侧边栏(窗格)」「开/合…窗格」「Show/Hide Sidebar」这类，
+ * 不对其他提示动手——否则会顺手干掉别的功能说明。
+ */
+function zscIsSidebarToggleTip(text) {
+	if (!text) {
+		return false;
+	}
+	if (/^(显示|隐藏|开|合)/.test(text) && /(侧边栏|侧栏|窗格|sidebar|pane)/i.test(text)) {
+		return true;
+	}
+	if (/show\s*\/\s*hide/i.test(text) && /(sidebar|pane)/i.test(text)) {
+		return true;
+	}
+	return false;
+}
+
+function zscDescribeEl(el) {
+	try {
+		let id = el.id ? "#" + el.id : "";
+		let cls = (el.className && typeof el.className === "string")
+			? "." + el.className.trim().split(/\s+/).join(".")
+			: "";
+		return String(el.tagName || "?").toLowerCase() + id + cls;
+	}
+	catch (e) {
+		return "?";
+	}
+}
+
+/** 扫一遍文档里已经挂上的匹配提示，直接摘掉（用于启动时的存量） */
+function zscStripSidebarTooltips(doc) {
+	let count = 0;
+	try {
+		let list = doc.querySelectorAll("[tooltiptext], [dynamic-tooltiptext], [title]");
+		for (let el of list) {
+			for (let attr of ZSC_TIP_ATTRS) {
+				let value = el.getAttribute(attr);
+				if (!value || !zscIsSidebarToggleTip(value)) {
+					continue;
+				}
+				el.removeAttribute(attr);
+				count++;
+				zscLog("strip tooltip (sweep): " + attr + "=" + value + " @" + zscDescribeEl(el));
+			}
+		}
+	}
+	catch (e) { /* ignore */ }
+	return count;
+}
+
+/**
+ * 鼠标刚进入元素时先下手：Zotero 的 tooltip 要等鼠标停 500ms 才弹，
+ * 我们在 mouseover 捕获阶段就把属性摘掉，气泡根本没机会出来。
+ * 顺便把「哪个节点挂了什么提示」记进日志（去重，最多 30 条），
+ * 万一还有别的怪提示，一看日志就知道它挂在哪。
+ */
+function zscOnTooltipHover(event) {
+	let el = event.target;
+	for (let depth = 0; depth < 8 && el && el.getAttribute; depth++, el = el.parentElement) {
+		let hit = "";
+		for (let attr of ZSC_TIP_ATTRS) {
+			let value = el.getAttribute(attr);
+			if (value && zscIsSidebarToggleTip(value)) {
+				hit = attr + "=" + value;
+				el.removeAttribute(attr);
+			}
+		}
+		if (hit) {
+			zscLog("strip tooltip: " + hit + " @" + zscDescribeEl(el));
+			return;
+		}
+	}
+	// 取证：把带提示的节点身份记一遍，便于定位到底是谁在弹气泡
+	try {
+		let node = event.target;
+		if (!node || !node.getAttribute || !ZSC) {
+			return;
+		}
+		let tip = node.getAttribute("tooltiptext") || "";
+		let dyn = node.getAttribute("dynamic-tooltiptext") || "";
+		let title = node.getAttribute("title") || "";
+		if (!tip && !dyn && !title) {
+			return;
+		}
+		if (!ZSC.tipSeen) {
+			ZSC.tipSeen = new Set();
+		}
+		let desc = zscDescribeEl(node);
+		if (ZSC.tipSeen.size >= 30 || ZSC.tipSeen.has(desc)) {
+			return;
+		}
+		ZSC.tipSeen.add(desc);
+		zscLog("tooltip owner: " + desc
+			+ " | tiptext=" + (tip || "-")
+			+ " | dynamic=" + (dyn || "-")
+			+ " | title=" + (title || "-"));
+	}
+	catch (e) { /* ignore */ }
+}
+
 function onMainWindowLoad({ window }, reason) {
 	if (!window || !ZSC) {
 		return;
@@ -750,6 +858,27 @@ function onMainWindowLoad({ window }, reason) {
 		zscError(e);
 	}
 	injectWindowStyle(window, doc);
+
+	// 去掉「显示/隐藏侧边栏 (Ctrl+Shift+S)」这类多余的悬浮提示：
+	// 启动时先扫一遍存量，鼠标进入时再拦一道（见 zscOnTooltipHover）
+	try {
+		doc.addEventListener("mouseover", zscOnTooltipHover, true);
+		ZSC.tipWatchers = ZSC.tipWatchers || [];
+		ZSC.tipWatchers.push([doc, zscOnTooltipHover]);
+		zscStripSidebarTooltips(doc);
+		// 侧边栏/条目面板是后渲染的，隔一会儿再补扫两次
+		for (let delay of [1500, 4000]) {
+			window.setTimeout(() => {
+				try {
+					zscStripSidebarTooltips(doc);
+				}
+				catch (e) { /* ignore */ }
+			}, delay);
+		}
+	}
+	catch (e) {
+		zscError(e);
+	}
 
 	// 「点开插件」= 点右侧栏图标条上我们那一格；捕获阶段委托，文库页/阅读器都覆盖
 	try {
@@ -791,6 +920,21 @@ function onMainWindowUnload({ window }, reason) {
 		}
 		if (ZSC) {
 			ZSC.paneWatchers = (ZSC.paneWatchers || []).filter((entry) => entry && entry[0]);
+		}
+	}
+	catch (e) { /* ignore */ }
+
+	// 清理"去提示"监听
+	try {
+		for (let entry of (ZSC?.tipWatchers || [])) {
+			if (entry && entry[0] === doc) {
+				doc.removeEventListener("mouseover", entry[1], true);
+				entry[0] = null;
+			}
+		}
+		if (ZSC) {
+			ZSC.tipWatchers = (ZSC.tipWatchers || []).filter((entry) => entry && entry[0]);
+			ZSC.tipSeen = null;
 		}
 	}
 	catch (e) { /* ignore */ }
