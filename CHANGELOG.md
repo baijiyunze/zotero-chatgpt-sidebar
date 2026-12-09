@@ -1,5 +1,25 @@
 # 更新日志 / Changelog
 
+## 1.7.7 — 登录排查：修正被清洗坏的 UA + 挑战页取证
+
+**排查结论**：邮箱登录（`chatgpt.com/auth/login_with`）本身是通的，但它一定会跳到
+`auth.openai.com/oauth/authorize`，而该域名会先返回 **403 + "Just a moment..."**
+（Cloudflare 托管挑战），十几秒后才放行。同一个网络下用真实 Chrome 访问同一页面
+是 200、无挑战，说明触发点在于内嵌浏览器的指纹/UA。日志里实测这次 QQ 邮箱登录：
+`403 → 18s 后 302 → email-verification`，最后 `callback/openai?code=…` 登录成功。
+
+**修复**：`zscPlainUA()` 之前把 Zotero 的 `Zotero/10.0.10` 后缀删掉就完事了，剩下
+`Mozilla/5.0 (…) Gecko/20100101` —— **真实浏览器不会发这种 UA**（Firefox 必有
+`Firefox/x`，Chrome 必有 `Chrome/x`），Cloudflare 的浏览器完整性检查会把它当脚本客户端。
+现在新增 `zscNormalizeUA()`：缺产品标识时按 `rv:` 补回 `Firefox/<版本>`；自定义 UA
+pref 也走同一套规范化。
+
+**取证**：
+- `UA-SENT <host> | <实际发出去的 UA>`（每次运行最多 5 条，只记文档请求）——
+  区分"UA 没设上"与"设上了仍被拦"
+- `UA=… readback=ok` —— 确认 customUserAgent 真落到 browsingContext 上
+- `CF-CHALLENGE title=… url=…` —— 面板停在人机校验页时单独记一条
+
 ## 1.7.6 — 去掉「显示/隐藏侧边栏 (Ctrl+Shift+S)」的悬浮提示
 
 **现象**：鼠标停在侧边栏面板上（"AI 侧边栏"标题那一带）会弹出

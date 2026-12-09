@@ -2701,14 +2701,39 @@ async function zscPdfUpload(bytes, info, win, options) {
 	return "failed";
 }
 
-/** 取去掉 "Zotero/x.y" 后缀的浏览器 UA */
+/**
+ * 把 UA 补成"真实浏览器会发的那种"。
+ *
+ * Zotero 的 UA 形如
+ *   `Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Zotero/10.0.10`
+ * —— Gecko 只对 Firefox 写 `Firefox/<版本>` 这个产品标识，非 Firefox 应用写应用名。
+ * 早先 zscPlainUA() 直接把 `Zotero/x` 删掉，剩下 `…Gecko/20100101` 就收尾了，
+ * 而**没有任何真实浏览器会发这种 UA**（Firefox 一定有 Firefox/x，Chrome 一定有 Chrome/x）。
+ * 结果 Cloudflare 的浏览器完整性检查把它当成脚本客户端：auth.openai.com 直接回
+ * 403 + "Just a moment..."，于是邮箱登录走不通；而 Google 登录那条链路先跳到
+ * accounts.google.com（不受 CF 拦），所以看起来"只有 Google 能登"。
+ */
+function zscNormalizeUA(ua) {
+	let u = String(ua || "").replace(/\s+/g, " ").trim();
+	if (!u) {
+		return ZSC_FALLBACK_UA;
+	}
+	// 已经带产品标识（Firefox/140.0、Chrome/126、Edg/…）就认为合法，原样返回
+	if (/\b(?:Firefox|FxiOS|CriOS|Chrome|Chromium|Edg|Edge|OPR|Safari|Version)\/\d+/.test(u)) {
+		return u;
+	}
+	let m = u.match(/\brv:(\d+(?:\.\d+)?)/i);
+	return u + " Firefox/" + (m ? m[1] : "140.0");
+}
+
+/** 取去掉 "Zotero/x.y" 后缀、并补齐产品标识的浏览器 UA */
 function zscPlainUA() {
 	try {
 		let ua = Cc["@mozilla.org/network/protocol;1?name=http"]
 			.getService(Ci.nsIHttpProtocolHandler).userAgent || "";
 		ua = ua.replace(/\s*Zotero\/[\d.]+/i, "").trim();
 		if (ua) {
-			return ua;
+			return zscNormalizeUA(ua);
 		}
 	}
 	catch (e) { /* ignore */ }
@@ -2728,7 +2753,7 @@ function zscApplyBrowserUA(browser) {
 		zscLog("UA override disabled by pref");
 		return;
 	}
-	let ua = String(zscGetPref("customUserAgent", "") || "").trim() || zscPlainUA();
+	let ua = zscNormalizeUA(String(zscGetPref("customUserAgent", "") || "").trim() || zscPlainUA());
 	let how = [];
 	try {
 		if (browser.browsingContext) {
@@ -2748,7 +2773,13 @@ function zscApplyBrowserUA(browser) {
 	catch (e) {
 		how.push("docShell:X");
 	}
-	zscLog("UA=" + ua + " [" + how.join(",") + "]");
+	// 回读一次，确证 customUserAgent 真的落到了这个 browsingContext 上
+	let read = "";
+	try {
+		read = String(browser.browsingContext && browser.browsingContext.customUserAgent || "");
+	}
+	catch (e) { read = "X"; }
+	zscLog("UA=" + ua + " [" + how.join(",") + "] readback=" + (read === ua ? "ok" : (read || "-")));
 }
 
 /** 浏览器状态快照（写进黑匣子日志 + 面板底部诊断行） */
@@ -2801,6 +2832,17 @@ function zscLogBrowserState(tag) {
 	}
 	catch (e) { /* ignore */ }
 	zscLog("[" + tag + "] " + info.join(" | "));
+
+	// 停在 Cloudflare 人机校验页时单独记一条：邮箱登录走不通的典型现场。
+	// （auth.openai.com/oauth/authorize 会先回 403 + "Just a moment..."，
+	//  正常十几秒后自己解开；解不开就一直停在这，需要把这一行发出来。）
+	try {
+		let t = String(browser.contentTitle || "");
+		if (ZSC_CF_TITLE_RE.test(t) || /__cf_chl|cf_chl_rt_tk/i.test(uri)) {
+			zscLog("CF-CHALLENGE title=" + JSON.stringify(t) + " url=" + String(uri).slice(0, 140));
+		}
+	}
+	catch (e) { /* ignore */ }
 
 	if (panel.diag && zscGetPref("showDiag", false)) {
 		try {
@@ -4691,11 +4733,41 @@ function zscStripFrameHeaders(channel) {
 	}
 }
 
+/**
+ * 记下**真正发出去**的 User-Agent（每次运行最多 5 条，只看文档请求）。
+ * zscApplyBrowserUA 的日志只是"打算设成什么"，这里才是 Gecko 实际发出去的，
+ * 用来分辨"UA 没设上"和"UA 设上了但 Cloudflare 还是拦"这两种情况。
+ */
+function zscLogEffectiveUA(channel, host) {
+	try {
+		if (!ZSC) {
+			return;
+		}
+		ZSC.uaSent = ZSC.uaSent || 0;
+		if (ZSC.uaSent >= 5) {
+			return;
+		}
+		let isDoc = channel.loadInfo?.externalContentPolicyType
+			=== Ci.nsIContentPolicy.TYPE_DOCUMENT;
+		if (!isDoc) {
+			return;
+		}
+		let ua = "";
+		try {
+			ua = channel.getRequestHeader("User-Agent");
+		}
+		catch (e) { ua = ""; }
+		ZSC.uaSent++;
+		zscLog("UA-SENT " + host + " | " + (ua || "(none)"));
+	}
+	catch (e) { /* ignore */ }
+}
+
 function zscMaybeOverrideUA(channel) {
 	if (!zscGetPref("plainUserAgent", true)) {
 		return;
 	}
-	let ua = String(zscGetPref("customUserAgent", "") || "").trim() || zscPlainUA();
+	let ua = zscNormalizeUA(String(zscGetPref("customUserAgent", "") || "").trim() || zscPlainUA());
 	let ours = zscChannelIsOurs(channel);
 	if (ours === false) {
 		return;
@@ -4716,6 +4788,7 @@ function startHttpObserver() {
 					if (topic === "http-on-modify-request") {
 						if (zscIsChatHost(host)) {
 							zscMaybeOverrideUA(channel);
+							zscLogEffectiveUA(channel, host);
 						}
 					}
 					else if (topic === "http-on-examine-response") {
