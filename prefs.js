@@ -19,7 +19,8 @@ pref("extensions.zotero.extensions.zoterogpt.zoomPercent", 85);
 pref("extensions.zoterogpt.autoOpen", true);
 // true = 面板底部显示[诊断]行（排查加载失败时开，平时关掉腾出空间）
 pref("extensions.zoterogpt.showDiag", false);
-pref("extensions.zoterogpt.toastOnSend", true);
+// true = 后台定时预连各家 AI 站点，切换时连接是热的（冷连接经代理要 11~16 秒）
+pref("extensions.zoterogpt.warmConnections", true);
 pref("extensions.zoterogpt.stripFrameHeaders", true);
 pref("extensions.zoterogpt.plainUserAgent", true);
 pref("extensions.zoterogpt.customUserAgent", "");

@@ -111,6 +111,17 @@
               "strict_max_version": "10.*"
             }
           }
+        },
+        {
+          "version": "1.8.3",
+          "update_link": "https://github.com/baijiyunze/zotero-chatgpt-sidebar/releases/download/v1.8.3/zotero-chatgpt-sidebar-1.8.3.xpi",
+          "update_hash": "sha256:adf41eb25529027ee5dc68f849697ca56c20ef8a05db717e7b143dae5f4018f8",
+          "applications": {
+            "zotero": {
+              "strict_min_version": "7.0",
+              "strict_max_version": "10.*"
+            }
+          }
         }
       ]
     }

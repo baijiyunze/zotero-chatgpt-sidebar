@@ -72,6 +72,11 @@ const ZSC_PROVIDERS = {
 			"button.composer-submit-button-color",
 		],
 		preferEnter: false,
+		// 后台预热用的小文件（见 zscWarmTick）：主站 + 静态资源域名
+		warmUrls: [
+			"https://chatgpt.com/robots.txt",
+			"https://cdn.oaistatic.com/robots.txt",
+		],
 		// 图标文件（标题栏按钮 / 下拉菜单 / 侧栏图标随当前服务切换）
 		icon: "openai-16.svg",
 		darkIcon: "openai-16-dark.svg",
@@ -114,6 +119,9 @@ const ZSC_PROVIDERS = {
 		// 一换，Zotero 注入用的 translator actor 就被销毁。所以它必须"派发完就返回"，
 		// 不能等结果——否则 translate() 一定以 Actor destroyed 报失败。
 		noWait: true,
+		warmUrls: [
+			"https://chat.deepseek.com/favicon.ico",
+		],
 		icon: "deepseek-16.svg",
 		darkIcon: "deepseek-16-dark.svg",
 		icon20: "deepseek-20.svg",
@@ -146,6 +154,11 @@ const ZSC_PROVIDERS = {
 			"button[type=\"submit\"]",
 		],
 		preferEnter: true,
+		warmUrls: [
+			"https://gemini.google.com/robots.txt",
+			"https://www.gstatic.com/generate_204",
+			"https://accounts.google.com/robots.txt",
+		],
 		icon: "gemini-16.svg",
 		darkIcon: "gemini-16-dark.svg",
 		icon20: "gemini-20.svg",
@@ -537,6 +550,13 @@ function zscCopyToClipboard(text) {
 	}
 }
 
+/**
+ * 右下角弹窗。
+ *
+ * 弹窗策略：**成功从不弹，只有失败才弹**。成功的结果只写在面板底部的提示行；
+ * 失败（内容已转存剪贴板、找不到 PDF、页面没就绪……）才弹窗，因为这类情况
+ * 静默会让人以为"已经发出去了"。
+ */
 function zscToast(win, message) {
 	try {
 		let options = { closeOnClick: true };
@@ -602,6 +622,206 @@ function zscNavigate(browser, url) {
 	}
 	zscLog("navigate ok=" + ok + " -> " + String(url).slice(0, 140));
 	return ok;
+}
+
+/* ------------------------------------------------------------------ */
+/* 连接预热：让"切换 AI"不必等冷连接                                    */
+/* ------------------------------------------------------------------ */
+
+// zsc_debug.log 实测：经代理到这些站点，新建 TLS 连接要 11~16 秒；连接只要还热着，
+// 首包不到 1 秒（冷 12.1s / 热 0.7s）。所以照 Zotero 自己的 HiddenBrowser.mjs 的做法，
+// 在主窗口挂一个 display:none 的浏览器，定时用**顶层导航**的方式请求各家的小文件——
+// 与真正切换时的首个请求是同一种加载，落在同一条连接池里。
+const ZSC_WARM_INTERVAL_MS = 60 * 1000;
+const ZSC_WARM_LOAD_TIMEOUT_MS = 20 * 1000;
+const ZSC_WARM_FIRST_DELAY_MS = 4 * 1000;
+
+function zscWarmEnabled() {
+	return !!zscGetPref("warmConnections", true);
+}
+
+/** 懒建预热用的隐藏浏览器（常驻，卸载窗口时销毁） */
+function zscGetWarmBrowser() {
+	if (ZSC.warmBrowser && ZSC.warmBrowser.ownerDocument) {
+		return ZSC.warmBrowser;
+	}
+	ZSC.warmBrowser = null;
+	let win = null;
+	try { win = Zotero.getMainWindow(); } catch (e) { /* ignore */ }
+	let doc = win && win.document;
+	if (!doc) {
+		return null;
+	}
+	let browser = doc.createXULElement("browser");
+	browser.id = "zsc-warm-browser";
+	browser.setAttribute("type", "content");
+	browser.setAttribute("remote", "true");
+	browser.setAttribute("maychangeremoteness", "true");
+	browser.setAttribute("disableglobalhistory", "true");
+	browser.style.display = "none";
+	doc.documentElement.appendChild(browser);
+	ZSC.warmBrowser = browser;
+	zscLog("warm browser created");
+	return browser;
+}
+
+/** 预热日志不刷屏：每个地址首次记一条，之后只在"慢 / 失败"时记 */
+function zscWarmLog(url, how, status, ms) {
+	let host = "";
+	try { host = Services.io.newURI(url).host; } catch (e) { host = url.slice(0, 40); }
+	ZSC.warmSeen = ZSC.warmSeen || {};
+	let key = host + "/" + url.split("/").pop();
+	let first = !ZSC.warmSeen[key];
+	ZSC.warmSeen[key] = true;
+	// "慢"说明连接已经凉了、这次是重新握手建连——记下来可以据此调 ZSC_WARM_INTERVAL_MS
+	if (first || ms >= 3000 || how !== "stop") {
+		zscLog("warm " + key + " " + how + " status=" + status + " ms=" + ms
+			+ (first ? " (first)" : ""));
+	}
+}
+
+/** 请求一个预热地址，等到顶层文档加载结束或超时 */
+function zscWarmLoad(url) {
+	return new Promise((resolve) => {
+		let browser = null;
+		try {
+			browser = ZSC.warmBrowser || zscGetWarmBrowser();
+		}
+		catch (e) {
+			zscLog("warm browser error: " + e);
+		}
+		if (!browser || !browser.webProgress) {
+			resolve("no-browser");
+			return;
+		}
+		let target = url + (url.includes("?") ? "&" : "?") + "zscwarm=" + Date.now();
+		let done = false;
+		let t0 = Date.now();
+		let listener = null;
+		let finish = (how, status) => {
+			if (done) {
+				return;
+			}
+			done = true;
+			try {
+				if (listener) {
+					browser.webProgress.removeProgressListener(listener);
+				}
+			}
+			catch (e) { /* ignore */ }
+			zscWarmLog(url, how, status, Date.now() - t0);
+			resolve(how);
+		};
+		listener = {
+			onStateChange(prog, req, flags, status) {
+				if ((flags & Ci.nsIWebProgressListener.STATE_STOP)
+					&& (flags & Ci.nsIWebProgressListener.STATE_IS_WINDOW)) {
+					finish(status === 0 ? "stop" : "stop-err", status);
+				}
+			},
+			onLocationChange() {},
+			onProgressChange() {},
+			onStatusChange() {},
+			onSecurityChange() {},
+			onContentBlockingEvent() {},
+		};
+		try {
+			browser.webProgress.addProgressListener(listener, Ci.nsIWebProgress.NOTIFY_STATE_WINDOW);
+		}
+		catch (e) {
+			zscLog("warm listener error: " + e);
+			resolve("listener-error");
+			return;
+		}
+		Zotero.Promise.delay(ZSC_WARM_LOAD_TIMEOUT_MS).then(() => finish("timeout", 0));
+		try {
+			browser.loadURI(Services.io.newURI(target), {
+				triggeringPrincipal: Services.scriptSecurityManager.getSystemPrincipal(),
+			});
+		}
+		catch (e) {
+			zscLog("warm load error: " + e);
+			finish("load-error", 0);
+		}
+	});
+}
+
+/**
+ * 把"当前没在用"的服务都预热一遍。当前服务的连接由它自己的页面流量维持，
+ * 不用管；上一轮还没跑完就跳过本轮。
+ */
+async function zscWarmTick() {
+	if (!ZSC || !zscWarmEnabled() || ZSC.warmBusy) {
+		return;
+	}
+	// 退避：上一轮全军覆没（多半是断网/休眠）就跳过若干轮，越连不上跳得越久（最多约 16 分钟）
+	if (ZSC.warmFailStreak > 0) {
+		ZSC.warmFailStreak -= 1;
+		return;
+	}
+	ZSC.warmBusy = true;
+	let results = [];
+	try {
+		let active = zscProv().id;
+		for (let id of zscProviderIDs()) {
+			if (id === active) {
+				continue;
+			}
+			for (let url of (ZSC_PROVIDERS[id].warmUrls || [])) {
+				results.push(await zscWarmLoad(url));
+			}
+		}
+	}
+	catch (e) {
+		zscLog("warm tick error: " + e);
+	}
+	finally {
+		ZSC.warmBusy = false;
+		ZSC.warmFailStreak = (results.length && results.every(r => r !== "stop"))
+			? Math.min((ZSC.warmFailStreak || 0) + 1, 15)
+			: 0;
+	}
+}
+
+function zscStartWarming(window) {
+	try {
+		if (ZSC.warmTimer) {
+			return;
+		}
+		window.setTimeout(() => {
+			try { zscWarmTick(); } catch (e) { zscLog("warm first error: " + e); }
+		}, ZSC_WARM_FIRST_DELAY_MS);
+		ZSC.warmTimer = {
+			window: window,
+			id: window.setInterval(() => {
+				try { zscWarmTick(); } catch (e) { zscLog("warm tick error: " + e); }
+			}, ZSC_WARM_INTERVAL_MS),
+		};
+		zscLog("warming started (every " + Math.round(ZSC_WARM_INTERVAL_MS / 1000) + "s)");
+	}
+	catch (e) {
+		zscLog("warming start failed: " + e);
+	}
+}
+
+function zscStopWarming() {
+	try {
+		if (ZSC && ZSC.warmTimer) {
+			// 定时器 ID 归创建它的窗口管，必须用同一个窗口来清
+			ZSC.warmTimer.window.clearInterval(ZSC.warmTimer.id);
+			ZSC.warmTimer = null;
+		}
+	}
+	catch (e) { /* ignore */ }
+	try {
+		if (ZSC && ZSC.warmBrowser) {
+			ZSC.warmBrowser.remove();
+		}
+	}
+	catch (e) { /* ignore */ }
+	if (ZSC) {
+		ZSC.warmBrowser = null;
+	}
 }
 
 /* ------------------------------------------------------------------ */
@@ -922,6 +1142,14 @@ function onMainWindowLoad({ window }, reason) {
 	catch (e) {
 		zscError(e);
 	}
+
+	// 后台预连各 AI 站点，让切换时连接是热的（见 zscWarmTick）
+	try {
+		zscStartWarming(window);
+	}
+	catch (e) {
+		zscError(e);
+	}
 }
 
 function onMainWindowUnload({ window }, reason) {
@@ -981,6 +1209,8 @@ function onMainWindowUnload({ window }, reason) {
 	catch (e) { /* ignore */ }
 	// 清理填充高度的 resize 监听
 	zscRemoveFillListener();
+	// 停掉后台预连
+	zscStopWarming();
 }
 
 function injectWindowStyle(window, doc) {
@@ -1637,11 +1867,8 @@ async function zscDeliverPrompt(content) {
 		if (zscPanelPageReady()) {
 			let res = await zscInjectIntoPage(content);
 			if (res.ok) {
-				let msg = res.confirmed ? zscT("sentCurrent") : zscT("sentUnclear");
-				zscSetStatus(msg);
-				if (zscGetPref("toastOnSend", true)) {
-					zscToast(Zotero.getMainWindow(), msg);
-				}
+				// 成功不弹窗：结果只写在面板底部提示行（弹窗策略见 zscToast 的注释）
+				zscSetStatus(res.confirmed ? zscT("sentCurrent") : zscT("sentUnclear"));
 				return;
 			}
 			// 页面在、但输入框还没渲染出来（或注入时机太早）→ 再等一轮；其他错误不必重试
@@ -1653,14 +1880,12 @@ async function zscDeliverPrompt(content) {
 	}
 	// 等不到就退回剪贴板，并说清"没有动你的对话"
 	let msg = zh
-		? "侧边栏还没准备好，内容已复制到剪贴板（没有新开对话）"
-		: "Sidebar wasn't ready — copied to clipboard (no new chat was opened)";
+		? "侧边栏未就绪，内容已复制"
+		: "Sidebar not ready — copied to clipboard";
 	zscCopyToClipboard(content);
 	zscSetStatus(msg);
 	zscShowDiag("[deliver] " + (zh ? "侧边栏未就绪" : "sidebar not ready"));
-	if (zscGetPref("toastOnSend", true)) {
-		zscToast(Zotero.getMainWindow(), msg);
-	}
+	zscToast(Zotero.getMainWindow(), msg);
 }
 
 /**
@@ -2601,9 +2826,8 @@ async function zscSendPdfInner(options) {
 	options = options || {};
 	let zh = zscIsZh();
 	let win = zscEnsureVisible(options);
-	// silent：只把结果写进面板底部提示行，不弹 ProgressWindow
-	// （那个系统小窗会"一闪而过"盖住屏幕，用户明确抱怨过）
-	let silent = !!options.silent || !zscGetPref("toastOnSend", true);
+	// silent：只把结果写进面板底部提示行，不弹窗
+	let silent = !!options.silent;
 	let toastIt = (msg) => {
 		zscSetStatus(msg);
 		if (!silent) {
@@ -2653,7 +2877,7 @@ async function zscPdfUpload(bytes, info, win, options) {
 	let silent = !!options.silent;
 	let toastIt = (msg) => {
 		zscSetStatus(msg);
-		if (!silent && zscGetPref("toastOnSend", true)) {
+		if (!silent) {
 			zscToast(win || Zotero.getMainWindow(), msg);
 		}
 	};
@@ -2725,7 +2949,8 @@ async function zscPdfUpload(bytes, info, win, options) {
 	}
 
 	if (ok) {
-		toastIt(verified ? zscT("pdfDone") : zscT("pdfDoneUnverified"));
+		// 成功不弹窗：只更新面板底部提示行
+		zscSetStatus(verified ? zscT("pdfDone") : zscT("pdfDoneUnverified"));
 		return "sent";
 	}
 	zscShowDiag("[pdf] " + (messages.join(" | ") || "no messages"));
@@ -4125,9 +4350,6 @@ async function zscAsk(text, options) {
 	if (String(zscGetPref("sendMode", "current") || "current") === "clipboard") {
 		zscCopyToClipboard(content);
 		zscSetStatus(zscT("copied"));
-		if (zscGetPref("toastOnSend", true)) {
-			zscToast(win, zscT("copied"));
-		}
 		return;
 	}
 
@@ -4138,9 +4360,6 @@ async function zscAsk(text, options) {
 			? "侧边栏已展开，正在准备对话…"
 			: "Sidebar opening — preparing the conversation…";
 		zscSetStatus(msg);
-		if (zscGetPref("toastOnSend", true)) {
-			zscToast(win, msg);
-		}
 		return;
 	}
 
@@ -4158,11 +4377,8 @@ async function zscAsk(text, options) {
 		if (res.ok) {
 			// 内容已经在输入框里、只是没确认发出时，**绝不能**报"失败并已复制"——
 			// 那会让用户以为没发出去而反复重试，同一条内容被发好几遍。
-			let msg = res.confirmed ? zscT("sentCurrent") : zscT("sentUnclear");
-			zscSetStatus(msg);
-			if (zscGetPref("toastOnSend", true)) {
-				zscToast(win, msg);
-			}
+			// 成功不弹窗，只更新面板底部提示行。
+			zscSetStatus(res.confirmed ? zscT("sentCurrent") : zscT("sentUnclear"));
 			return;
 		}
 		// "页面/输入框还没就绪"这类失败值得再等几轮，不该立刻放弃
@@ -4176,9 +4392,7 @@ async function zscAsk(text, options) {
 		zscCopyToClipboard(content);
 		zscSetStatus(reason);
 		zscShowDiag("[inject] " + (res.messages.join(" | ") || "no messages"));
-		if (zscGetPref("toastOnSend", true)) {
-			zscToast(win, reason);
-		}
+		zscToast(win, reason);
 		return;
 	}
 
@@ -4237,9 +4451,6 @@ function zscSendPrompt(prompt, win) {
 	}
 	else {
 		zscSetStatus(zscT("sentNew"));
-	}
-	if (zscGetPref("toastOnSend", true)) {
-		zscToast(win || Zotero.getMainWindow(), truncated ? zscT("sentTruncated") : zscT("sentNew"));
 	}
 }
 
@@ -4537,6 +4748,8 @@ function zscSwitchProvider() {
 			}
 			zscNavigate(browser, prov.url);
 			ZSC.panel.lastURL = prov.url;
+			// 刚切走的那个服务现在成了"非当前"，顺手补一轮预热，免得等下一个定时周期
+			Zotero.Promise.delay(3000).then(() => zscWarmTick()).catch(() => {});
 		}
 		if (win) {
 			zscSetStatus((zscIsZh() ? "已切换到 " : "Switched to ") + prov.label + "…");
@@ -4858,9 +5071,15 @@ function startHttpObserver() {
 									=== Ci.nsIContentPolicy.TYPE_DOCUMENT;
 							}
 							catch (e) { /* ignore */ }
-							if (isDoc || status >= 400) {
-								zscLogHttp("http " + status + " " + String(channel.URI?.spec || "").slice(0, 200));
-							}
+						// 后台预热请求（URL 带 zscwarm=）不记：每分钟都有，会刷屏并吃掉日志条数上限
+						let isWarm = false;
+						try {
+							isWarm = String(channel.URI?.spec || "").indexOf("zscwarm=") !== -1;
+						}
+						catch (e) { /* ignore */ }
+						if ((isDoc || status >= 400) && !isWarm) {
+							zscLogHttp("http " + status + " " + String(channel.URI?.spec || "").slice(0, 200));
+						}
 							zscStripFrameHeaders(channel);
 						}
 					}
