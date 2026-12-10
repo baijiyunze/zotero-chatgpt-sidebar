@@ -15,6 +15,7 @@
 				preference="extensions.zoterogpt.provider">
 				<html:option value="chatgpt">ChatGPT</html:option>
 				<html:option value="deepseek">DeepSeek</html:option>
+				<html:option value="gemini">Gemini</html:option>
 			</html:select>
 		</hbox>
 		<description>也可以直接点面板标题栏上那个 AI 图标（会显示当前服务的 logo），在弹出的菜单里按图标选择，切换后侧边栏立刻载入对应站点。两边的登录状态互相独立，各登录一次即可，都会记住。</description>
@@ -75,7 +76,7 @@
 
 	<groupbox>
 		<label><html:h2>内嵌网页兼容性 / Embedding</html:h2></label>
-		<description>chatgpt.com 会用 X-Frame-Options / CSP frame-ancestors 禁止被网页框架嵌入。开启下面的开关后，插件会在响应阶段剥离这两个限制，使网页能显示在右侧栏里（仅对 ChatGPT 相关域名生效）。</description>
+		<description>AI 站点会用 X-Frame-Options / CSP frame-ancestors 禁止被网页框架嵌入。开启下面的开关后，插件会在响应阶段剥离这两个限制，使网页能显示在右侧栏里（仅对支持的 AI 站点域名生效）。</description>
 		<checkbox id="zsc-pref-strip" label="剥离 X-Frame-Options 与 CSP frame-ancestors（推荐开启）"
 			native="true"
 			data-zsc-pref="stripFrameHeaders" data-zsc-type="bool"

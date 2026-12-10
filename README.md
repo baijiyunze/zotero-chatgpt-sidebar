@@ -1,13 +1,13 @@
 # Zotero AI Sidebar
 
-在 **Zotero 里直接使用网页版 AI 对话（ChatGPT / DeepSeek）** 的插件：
+在 **Zotero 里直接使用网页版 AI 对话（ChatGPT / DeepSeek / Gemini）** 的插件：
 
-> **支持的服务**：ChatGPT（chatgpt.com）、DeepSeek（chat.deepseek.com）。
-> **切换方式**：面板标题栏上那个图标就是 AI 选择器——它显示当前服务的 logo（ChatGPT 结形 / DeepSeek 小鲸鱼），
+> **支持的服务**：ChatGPT（chatgpt.com）、DeepSeek（chat.deepseek.com）、Gemini（gemini.google.com）。
+> **切换方式**：面板标题栏上那个图标就是 AI 选择器——它显示当前服务的 logo（ChatGPT 结形 / DeepSeek 小鲸鱼 / Gemini 星芒），
 > 点一下弹出带图标的菜单，选哪家就切到哪家，侧栏、标题图标、右栏图标条会一起换，**不用重启**。
 > 设置面板里的「AI 服务」下拉框是同一件事的另一个入口。两边的登录状态互相独立，各登录一次即可。
 
-- **右侧栏内嵌 ChatGPT / DeepSeek 网页版**，登录个人账号（Free / Plus 均可），登录状态随 Zotero 配置保存，重启不丢
+- **右侧栏内嵌 ChatGPT / DeepSeek / Gemini 网页版**，登录个人账号（Free / Plus 均可），登录状态随 Zotero 配置保存，重启不丢
 - **图标下拉切换 AI**：标题栏按钮 = 当前服务 logo，点开是带 logo 的服务菜单（1.7.1 起）
 - **PDF / EPUB 划词 → 直接发到当前对话**：选中文字后弹窗多出「发送到对话框」按钮，选中的原文**原样**发进右侧栏里**当前打开的那个对话**——不加提示词、不新开对话、不跳回文库页面、不弹开阅读器左侧栏
 - **一键把整篇论文 PDF 送进对话**（面板标题栏的纸飞机按钮，点一下就发，**不点不发**；另有阅读器正文右键、条目列表右键两个手动入口）。阅读器工具栏上的「ChatGPT / 📎 PDF」按钮已按用户要求移除（v1.5.3，功能重复）。PDF 只放进输入框、不自动提交，你按回车即可，于是可以让 GPT 结合全文逐句解释。**发送全程论文页原地不动**——不切标签页、不弹阅读器左右侧栏、不重开阅读器
