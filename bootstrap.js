@@ -572,21 +572,23 @@ function zscNavigate(browser, url) {
 	}
 	let principal = Services.scriptSecurityManager.getSystemPrincipal();
 	let ok = false;
-	// 首选：字符串形式的 loadURI（Gecko 140 支持，最稳）
+	// 首选：nsIURI 形式。字符串形式在 Zotero 10.0.10 里必抛
+	// "TypeError: 'uri' member of CancelContentJSOptions is not an object"，
+	// 留作第二兜底，最后用 src 属性。
 	try {
-		browser.loadURI(url, { triggeringPrincipal: principal });
+		browser.loadURI(Services.io.newURI(url), { triggeringPrincipal: principal });
 		ok = true;
 	}
 	catch (e) {
-		zscLog("loadURI(str) failed: " + e);
+		zscLog("loadURI(uri) failed: " + e);
 	}
 	if (!ok) {
 		try {
-			browser.loadURI(Services.io.newURI(url), { triggeringPrincipal: principal });
+			browser.loadURI(url, { triggeringPrincipal: principal });
 			ok = true;
 		}
 		catch (e2) {
-			zscLog("loadURI(uri) failed: " + e2);
+			zscLog("loadURI(str) failed: " + e2);
 		}
 	}
 	if (!ok) {
@@ -4513,7 +4515,27 @@ function zscSwitchProvider() {
 	try { win = Zotero.getMainWindow(); } catch (e) { /* ignore */ }
 	try {
 		if (ZSC && ZSC.panel && ZSC.panel.browser) {
-			zscNavigate(ZSC.panel.browser, prov.url);
+			let browser = ZSC.panel.browser;
+			// 先停掉在途导航、把面板清空，再做真正的跳转：
+			// 1) 切换瞬间面板变白 = 明确的视觉反馈。走代理访问 Google 时首包要 5~10s，
+			//    不清空的话期间面板停在旧站，看起来就像"没切过去"。
+			// 2) 取消上一次还没完成的慢导航——否则它晚到的重定向链会劫走新页面
+			//    （表现为"切到 DeepSeek 后页面突然自己变回 Gemini"）。
+			try {
+				browser.webNavigation.stop(Ci.nsIWebNavigation.STOP_ALL);
+			}
+			catch (e) {
+				zscLog("stop in-flight nav failed: " + e);
+			}
+			try {
+				browser.loadURI(Services.io.newURI("about:blank"), {
+					triggeringPrincipal: Services.scriptSecurityManager.getSystemPrincipal(),
+				});
+			}
+			catch (e) {
+				zscLog("blank failed: " + e);
+			}
+			zscNavigate(browser, prov.url);
 			ZSC.panel.lastURL = prov.url;
 		}
 		if (win) {
